@@ -1237,7 +1237,7 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, e):
         self._dragging(False)
-        paths, skipped = audio_paths(e.mimeData())
+        paths, skipped = audio_paths(e.mimeData(), self.out_dir)
         if not paths:
             self.notify("No audio files found")
         else:
