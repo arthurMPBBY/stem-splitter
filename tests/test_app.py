@@ -325,7 +325,9 @@ def test_dropped_folder_includes_its_subfolders(tmp_path):
 
     mime = QMimeData()
     mime.setUrls([QUrl.fromLocalFile(str(artist))])
-    assert audio_paths(mime) == (songs, 0)
+    assert audio_paths(mime, tmp_path / "out") == (songs, 0)
+    assert audio_paths(mime, first) == ([songs[0], songs[-1]], 0)      # stems in the output folder aren't songs
+    assert audio_paths(mime, artist) == (songs, 0)                     # unless it's the one that was dropped
 
 
 def test_songs_with_the_same_name_get_their_own_folder(window, tmp_path):
