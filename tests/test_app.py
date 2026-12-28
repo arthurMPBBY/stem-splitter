@@ -450,6 +450,60 @@ def test_split_in_the_window_shows_tracks(monkeypatch, window, song, tmp_path):
     assert heard() == ["vocals", *stems[2:]]
 
 
+def test_every_song_keeps_its_mix_until_it_is_split_again(window, song, tmp_path):
+    def split(row, folder):
+        stems = {}
+        for name in ("vocals", "drums"):
+            stems[name] = tmp_path / f"{folder} - {name}.wav"
+            sf.write(str(stems[name]), np.zeros((4800, 2), np.float32), 48000)
+        window.running_indices = [row]
+        window._on_done(0, eng.Result(stems=stems, sample_rate=48000, residual_db=-100.0))
+        window.running_indices = []
+
+    def mix():
+        return {t.name: (t.mute.isChecked(), t.solo.isChecked(), t.fader.value())
+                for t in window.tracks if t.path}
+
+    other = tmp_path / "in" / "other.wav"
+    other.write_bytes(song.read_bytes())
+    window.add_files([song, other])
+    window.tracks[0].fader.setValue(-20)                # the song itself, not split yet
+    window.queue.setCurrentRow(1)
+    assert mix() == {"original": (False, False, 0)}
+    window.queue.setCurrentRow(0)
+    assert mix() == {"original": (False, False, -20)}
+
+    fresh = {"original": (True, False, 0), "vocals": (False, False, 0), "drums": (False, False, 0)}
+    split(0, "first")
+    split(1, "other")
+    assert mix() == fresh                               # new stems start from the defaults
+    original, vocals, drums = window.tracks
+    original.mute.setChecked(False)
+    vocals.solo.setChecked(True)
+    vocals.fader.setValue(-12)
+    drums.mute.setChecked(True)
+    mine = mix()
+    gains = window._gains()
+    window.queue.setCurrentRow(1)
+    assert mix() == fresh
+    window.queue.setCurrentRow(0)
+    assert mix() == mine and window._gains() == gains
+
+    first = window.songs[0]
+    first.job = window._make_job(first.path, tmp_path / "out")
+    first.set("waiting", "Waiting")                     # a second split starts, and is cancelled
+    window.show_song(0)
+    assert mix() == {"original": (False, False, 0)}
+    window.queue.setCurrentRow(1)
+    window.queue.setCurrentRow(0)
+    window._not_split(first)
+    window.show_song(0)
+    assert mix() == mine
+
+    split(0, "second")
+    assert mix() == fresh
+
+
 def test_cancelling_a_second_split_keeps_the_first_stems(monkeypatch, window, song, tmp_path):
     fake = FakeSeparator()
     monkeypatch.setattr(window.engine, "_get_separator", lambda *a: fake)

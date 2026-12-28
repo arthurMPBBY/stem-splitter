@@ -710,6 +710,15 @@ class Track(QWidget):
         self.fader.valueChanged.connect(self._fader_moved)
         self._fader_moved()
 
+    def mix(self) -> tuple[bool, bool, int]:
+        """Mute, solo and the fader's position, for set_mix()."""
+        return self.mute.isChecked(), self.solo.isChecked(), self.fader.value()
+
+    def set_mix(self, mute: bool, solo: bool, level: int):
+        self.mute.setChecked(mute)
+        self.solo.setChecked(solo)
+        self.fader.setValue(level)
+
     def _fader_moved(self):
         self.readout.setText(show_db(self.fader.db()))
         self.changed.emit()

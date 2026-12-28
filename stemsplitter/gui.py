@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import soundfile as sf
@@ -111,6 +111,7 @@ class SongEntry:
     job: eng.Job | None = None
     result: eng.Result | None = None
     folder: Path | None = None      # where its stems go, chosen at the first split
+    mix: dict[str, tuple[bool, bool, int]] = field(default_factory=dict)    # Track.mix() of every track
 
     def set(self, state: str, status: str):
         self.state, self.status = state, status
@@ -793,6 +794,7 @@ class MainWindow(QMainWindow):
         s = self.songs[i]
         self.overviews.forget(res.stems.values())
         s.result = res
+        s.mix = {}
         s.set("done", "")
         self._refresh_item(i)
         self.log_view.appendPlainText(f"{s.path.name}: leftover {res.residual_db:.0f} dB relative to the song")
@@ -848,6 +850,8 @@ class MainWindow(QMainWindow):
     # -- selected song ----------------------------------------------------------------
     def show_song(self, i: int):
         s = self.songs[i] if 0 <= i < len(self.songs) else None
+        if self._has_mix():
+            self.shown.mix = {t.name: t.mix() for t in self.tracks if t.path}
         self.shown = s
         self._clear_tracks()
         self.timeline.reset()
@@ -864,10 +868,22 @@ class MainWindow(QMainWindow):
                 self.tracks[0].lane.set_state(progress=s.progress)
             else:
                 self._show_coming(*eng.expected_stems(self._make_job(s.path, self.out_dir)))
+            if self._has_mix():
+                for t in self.tracks:
+                    if t.name in s.mix:
+                        t.set_mix(*s.mix[t.name])
             self._apply_mix()
             self.overviews.request(s.path)
         self._show_progress()
         self._refresh_buttons()
+
+    def _has_mix(self) -> bool:
+        """Whether the tracks are what the shown song's mix is for: not while it is split again,
+        when only the song itself plays, nor before new stems are on screen."""
+        if not self.shown:
+            return False
+        stems = self.shown.result.stems.values() if self.shown.result else ()
+        return [t.path for t in self.tracks[1:] if t.path] == list(stems)
 
     def _refresh_buttons(self):
         s = self.shown
