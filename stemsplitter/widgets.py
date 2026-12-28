@@ -87,8 +87,9 @@ def _folder_audio(folder: Path, seen: set[Path]) -> list[Path]:
     return songs
 
 
-def audio_paths(mime: QMimeData) -> tuple[list[Path], int]:
-    """Expand folders, with their subfolders, and count dropped items with no usable audio."""
+def audio_paths(mime: QMimeData, out_dir: Path) -> tuple[list[Path], int]:
+    """Expand folders, with their subfolders, and count dropped items with no usable audio.
+    The output folder inside a dropped one is left out: its files are stems, not songs."""
     paths = []
     skipped = 0
     for url in mime.urls():
@@ -98,7 +99,7 @@ def audio_paths(mime: QMimeData) -> tuple[list[Path], int]:
         path = Path(url.toLocalFile())
         try:
             if path.is_dir():
-                audio = _folder_audio(path, set())
+                audio = _folder_audio(path, {out_dir.resolve()} - {path.resolve()})
             else:
                 audio = [path] if path.suffix.lower() in AUDIO_EXT and path.is_file() else []
         except OSError:
