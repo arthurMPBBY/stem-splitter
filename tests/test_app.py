@@ -292,6 +292,42 @@ def test_drop_reports_empty_and_partial_results(window, tmp_path):
     assert len(window.songs) == 1 and "1 skipped" in window.notice.text()
 
 
+def link_folder(link, target):
+    """A junction on Windows, which needs no special rights, and a symlink elsewhere."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_dropped_folder_includes_its_subfolders(tmp_path):
+    from PySide6.QtCore import QMimeData, QUrl
+    from stemsplitter.widgets import audio_paths
+
+    artist = tmp_path / "Artist"
+    first, second = artist / "Album 1", artist / "Album 2"
+    hidden = [artist / ".trash"]
+    if os.name == "nt":
+        hidden.append(artist / "hidden")
+    for d in (first / "Disc 2", second, *hidden):
+        d.mkdir(parents=True)
+    songs = [artist / "single.mp3", first / "01.wav", first / "02.FLAC", first / "Disc 2" / "03.wav",
+             second / "01.wav"]
+    for f in (*songs, first / "cover.png", tmp_path / "elsewhere.wav", *(d / "no.wav" for d in hidden)):
+        f.touch()
+    if os.name == "nt":
+        import ctypes
+        assert ctypes.windll.kernel32.SetFileAttributesW(str(artist / "hidden"), 2)     # Hidden
+    link_folder(first / "back", artist)            # to a folder above
+    link_folder(second / "up", tmp_path)           # to above the dropped folder
+    link_folder(second / "again", first)           # the same songs a second time
+
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(artist))])
+    assert audio_paths(mime) == (songs, 0)
+
+
 def test_songs_with_the_same_name_get_their_own_folder(window, tmp_path):
     window.out_dir = tmp_path
     window.add_files([Path("x/Song.wav"), Path("y/song.mp3"), Path("z/other.wav")])

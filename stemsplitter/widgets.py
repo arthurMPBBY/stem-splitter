@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -55,8 +56,39 @@ def reveal_in_folder(path: Path):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
 
+def _is_hidden(path: Path) -> bool:
+    """A dot name, or the Hidden attribute on Windows."""
+    attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    return path.name.startswith(".") or bool(attributes & stat.FILE_ATTRIBUTE_HIDDEN)
+
+
+def _folder_audio(folder: Path, seen: set[Path]) -> list[Path]:
+    """The songs in a folder, then those in each of its subfolders, by name."""
+    real = folder.resolve()
+    if real in seen:        # reached a second time through a link or junction
+        return []
+    seen.add(real)
+    songs, subfolders = [], []
+    for p in sorted(folder.iterdir()):
+        try:
+            if p.is_dir():
+                # A link back to this folder or one above it would lead round in circles.
+                if not _is_hidden(p) and not real.is_relative_to(p.resolve()):
+                    subfolders.append(p)
+            elif p.suffix.lower() in AUDIO_EXT and p.is_file():
+                songs.append(p)
+        except OSError:
+            continue
+    for sub in subfolders:
+        try:
+            songs += _folder_audio(sub, seen)
+        except OSError:     # one unreadable subfolder doesn't lose the rest
+            continue
+    return songs
+
+
 def audio_paths(mime: QMimeData) -> tuple[list[Path], int]:
-    """Expand one folder level and count dropped items with no usable audio."""
+    """Expand folders, with their subfolders, and count dropped items with no usable audio."""
     paths = []
     skipped = 0
     for url in mime.urls():
@@ -65,8 +97,10 @@ def audio_paths(mime: QMimeData) -> tuple[list[Path], int]:
             continue
         path = Path(url.toLocalFile())
         try:
-            candidates = sorted(path.iterdir()) if path.is_dir() else [path]
-            audio = [p for p in candidates if p.suffix.lower() in AUDIO_EXT and p.is_file()]
+            if path.is_dir():
+                audio = _folder_audio(path, set())
+            else:
+                audio = [path] if path.suffix.lower() in AUDIO_EXT and path.is_file() else []
         except OSError:
             audio = []
         if not audio:

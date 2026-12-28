@@ -65,7 +65,7 @@ The first start installs everything automatically: Python if it's missing, then 
 
 ## Features
 
-- Drag songs (WAV, FLAC, MP3, M4A, AIFF, OGG…) or whole folders into a queue. The status bar reports skipped items and drops without audio.
+- Drag songs (WAV, FLAC, MP3, M4A, AIFF, OGG…) or whole folders, subfolders included, into a queue. The status bar reports skipped items and drops without audio.
 - **Listen to all stems together**, in sync on a timeline: mute, solo, a level fader and a meter per track, zoom, loop, and the original song to compare with.
 - **Drag a track's name straight into your DAW**, or right-click it for **Save as…** (WAV 32f / WAV 24 / FLAC 24). Copying all stems asks once before replacing any files.
 - **Export the mix** as one file with the current mute, solo and levels, for example a karaoke version or a drumless practice track.
