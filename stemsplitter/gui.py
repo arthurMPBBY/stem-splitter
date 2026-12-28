@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from . import engine as eng
 from . import theme
-from .player import MASTER, Player
+from .player import MASTER, Player, export_mix
 from .theme import SOFT, TEXT, font
 from .widgets import (
     AUDIO_EXT, SONG, Check, ComboBox, Fader, Meter, Overview, OverviewLoader, Ruler, SmallButton,
@@ -235,6 +235,9 @@ class MainWindow(QMainWindow):
         self._at = 0.0                              # playhead, seconds
         self._copy_dir: dict[Path, tempfile.TemporaryDirectory] = {}   # song -> folder of its decoded copy
         self._copy_file: dict[Path, Path | None] = {}                  # song -> decoded copy (None: failed)
+        self._exporting: SongEntry | None = None    # its mix is being written
+        self._export_thread: threading.Thread | None = None
+        self._export_stop = threading.Event()
         self.timeline = Timeline(self)
         self.overviews = OverviewLoader(self)
         self.overviews.ready.connect(self._on_overview)
@@ -244,6 +247,7 @@ class MainWindow(QMainWindow):
         self.player.playing.connect(self._on_playing)
         self.player.failed.connect(self.notify)
         self._decoded.connect(self._on_decoded)
+        self._mix_exported.connect(self._on_mix_exported)
         self.timeline.seek.connect(self.player.seek)
         self.timeline.changed.connect(self._sync_scroll)
         self.timeline.loop_changed.connect(self._on_loop)
@@ -291,11 +295,18 @@ class MainWindow(QMainWindow):
         self.master.valueChanged.connect(self._apply_mix)
         lay.addWidget(self.master_meter); lay.addSpacing(6); lay.addWidget(self.master); lay.addWidget(self.master_db)
         lay.addStretch(1)
-        self.export_all_btn = button("Export all…", self.export_all)
+        self.export_btn = QPushButton("Export ▾"); self.export_btn.setFocusPolicy(Qt.TabFocus)
+        self.export_btn.setAccessibleName("Export")
+        self.export_btn.setToolTip("Copy all stems, or save what you hear as one file with the current "
+                                   "mute, solo and levels")
+        menu = QMenu(self)
+        menu.addAction("All stems…", self.export_all)
+        self.export_mix_act = menu.addAction("Mix as one file…", self.export_mix)
+        self.export_btn.setMenu(menu)
         self.open_folder_btn = button("Open folder", self.open_song_folder)
         more = QPushButton("•••"); more.setAccessibleName("Menu"); more.setFocusPolicy(Qt.TabFocus)
         more.setMenu(self._fill_menu(QMenu(self)))
-        for b in (self.export_all_btn, self.open_folder_btn, more):
+        for b in (self.export_btn, self.open_folder_btn, more):
             lay.addWidget(b)
         return w
 
@@ -692,7 +703,7 @@ class MainWindow(QMainWindow):
 
     def start(self, only_this: bool = False):
         sel = self.queue.currentRow()
-        if sel < 0:
+        if sel < 0 or self.songs[sel] is self._exporting:      # its stems are being read
             return
         todo = [sel] if only_this or self.songs[sel].state == "done" else self._to_split()
         todo = [i for i in todo if i not in self.running_indices]
@@ -862,7 +873,9 @@ class MainWindow(QMainWindow):
         s = self.shown
         busy = self.queue.currentRow() in self.running_indices
         mixing = bool(s and s.result) and not busy
-        self.export_all_btn.setEnabled(mixing); self.open_folder_btn.setEnabled(mixing)
+        self.export_mix_act.setEnabled(not self._exporting)
+        self.export_mix_act.setText("Exporting the mix…" if self._exporting else "Mix as one file…")
+        self.export_btn.setEnabled(mixing); self.open_folder_btn.setEnabled(mixing)
         self.remove_btn.setEnabled(bool(s) and not busy)
         for b in (self.play_btn, self.start_btn, self.loop_btn):
             b.setEnabled(bool(s))
@@ -870,7 +883,7 @@ class MainWindow(QMainWindow):
         n = len(self._to_split())
         batch = bool(s) and not busy and s.state != "done" and n > 1
         self.only_btn.setVisible(batch)
-        self.go_btn.setEnabled(bool(s) and not busy)
+        self.go_btn.setEnabled(bool(s) and not busy and s is not self._exporting)
         self.go_btn.setText(("Add %s to the queue" % (f"{n} songs" if batch else "song")) if self.worker and not busy
                             else f"Split all {n} songs" if batch
                             else "Split again" if s and s.state == "done" else "Split stems")
@@ -1000,16 +1013,19 @@ class MainWindow(QMainWindow):
         if was_playing:
             self.player.play()
 
+    def _gains(self) -> dict[str, float]:
+        """The level of every track after mute and solo."""
+        soloed = any(t.solo.isChecked() for t in self.tracks)
+        return {t.name: t.fader.gain() if (t.solo.isChecked() if soloed else not t.mute.isChecked()) else 0.0
+                for t in self.tracks if t.path}
+
     def _apply_mix(self):
         self.master_db.setText(show_db(self.master.db()))
         soloed = any(t.solo.isChecked() for t in self.tracks)
-        gains = {}
         for t in self.tracks:
             if t.path:
-                on = t.solo.isChecked() if soloed else not t.mute.isChecked()
-                t.set_audible(on)
-                gains[t.name] = t.fader.gain() if on else 0.0
-        self.player.set_gains(gains, self.master.gain())
+                t.set_audible(t.solo.isChecked() if soloed else not t.mute.isChecked())
+        self.player.set_gains(self._gains(), self.master.gain())
 
     # -- playback ---------------------------------------------------------------------
     def _on_position(self, seconds: float):
@@ -1061,6 +1077,16 @@ class MainWindow(QMainWindow):
         if text:
             self.notice_timer.start(8000)
 
+    def _with_extension(self, typed: Path, fmt: str) -> Path | None:
+        """The path with the extension of the format, or None to keep a file that is there.
+        The dialog only asked about the name as it was typed."""
+        dest = eng.output_path(typed, fmt)
+        if dest != typed and dest.exists() and QMessageBox.question(
+                self, "Replace the file?", f"{dest.name} already exists. Do you want to replace it?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return None
+        return dest
+
     def save_stem(self, t: Track):
         start = str(Path(self.settings.value("last_save_dir", str(Path.home()))) / t.path.name)
         filters = "Same as source (*%s);;WAV 32-bit float (*.wav);;WAV 24-bit (*.wav);;FLAC 24-bit (*.flac)" % t.path.suffix
@@ -1071,11 +1097,8 @@ class MainWindow(QMainWindow):
         self.settings.setValue("last_save_dir", str(dest.parent))
         fmt = None if chosen.startswith("Same") else chosen.split(" (")[0]
         if fmt:
-            # The dialog only asked about the name as it was typed, not with the right extension.
-            typed, dest = dest, eng.output_path(dest, fmt)
-            if dest != typed and dest.exists() and QMessageBox.question(
-                    self, "Replace the file?", f"{dest.name} already exists. Do you want to replace it?",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            dest = self._with_extension(dest, fmt)
+            if not dest:
                 return
         try:
             if fmt:
@@ -1089,6 +1112,57 @@ class MainWindow(QMainWindow):
             self.notify(message)
         except Exception as e:
             QMessageBox.critical(self, "The stem wasn't saved", str(e))
+
+    _mix_exported = Signal(object, bool, object)    # file, clipped, Exception or None (from export_mix)
+
+    def export_mix(self):
+        """Save what the player plays as one file."""
+        s = self.shown
+        if not s or not s.result or self._exporting:
+            return
+        paths, gains, master = dict(self._loaded), self._gains(), self.master.gain()
+        if not master or not any(gains.get(name) for name in paths):
+            self.notify("Nothing to export: every track is silent")
+            return
+        start = str(Path(self.settings.value("last_save_dir", str(Path.home()))) / f"{s.path.stem} - mix.wav")
+        filters = ";;".join(f"{name} (*.{ext})" for name, (ext, _) in eng.OUTPUT_FORMATS.items())
+        dest, chosen = QFileDialog.getSaveFileName(self, "Export the mix", start, filters)
+        if not dest:
+            return
+        fmt = chosen.split(" (")[0]
+        dest = self._with_extension(Path(dest), fmt)
+        if not dest:
+            return
+        self.settings.setValue("last_save_dir", str(dest.parent))
+        sources = [s.path, *s.result.stems.values()]
+        if dest.exists() and any(p.exists() and dest.samefile(p) for p in sources):
+            QMessageBox.warning(self, "Choose another name", f"{dest.name} is the song or one of its stems.")
+            return
+
+        def work():     # takes a few seconds; the window stays responsive meanwhile
+            clipped, error = False, None
+            try:
+                clipped = export_mix(paths, gains, master, dest, fmt, self._export_stop.is_set)
+            except eng.Cancelled:
+                return                          # the window is closing
+            except Exception as e:
+                logging.exception("Could not export the mix to %s", dest)
+                error = e
+            self._mix_exported.emit(dest, clipped, error)
+
+        self._exporting = s
+        self._refresh_buttons()
+        self.notify("Exporting the mix…")
+        self._export_thread = threading.Thread(target=work, daemon=True)
+        self._export_thread.start()
+
+    def _on_mix_exported(self, dest: Path, clipped: bool, error: Exception | None):
+        self._exporting = None
+        self._refresh_buttons()
+        if error:
+            QMessageBox.critical(self, "The mix wasn't exported", str(error))
+        else:
+            self.notify(f"Saved {dest.name}" + (f". {eng.clipping_warning(['mix'])}" if clipped else ""))
 
     def open_song_folder(self):
         if self.shown and self.shown.result:
@@ -1174,6 +1248,9 @@ class MainWindow(QMainWindow):
             self.thread.quit()
             self.thread.wait(30000)     # the model stops at its next chunk
         self._keep_awake(False)
+        if self._export_thread:
+            self._export_stop.set()
+            self._export_thread.join()
         self.player.close()
         for folder in self._copy_dir.values():
             folder.cleanup()

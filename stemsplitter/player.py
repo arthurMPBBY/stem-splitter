@@ -5,16 +5,21 @@
 """
 from __future__ import annotations
 
+import os
+import tempfile
 import threading
 import time
 from collections import deque
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import soundfile as sf
 import soxr
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+
+from . import engine as eng
 
 BUFFER_SECONDS = 0.2
 MASTER = "*"        # the sum of all stems, in the levels
@@ -67,6 +72,41 @@ class StemMixer:
         for f in self.files.values():
             f.close()
         self.files = {}
+
+
+def export_mix(paths: dict[str, Path], gains: dict[str, float], master: float, dest: Path, fmt: str,
+               stopped: Callable[[], bool] = lambda: False) -> bool:
+    """Write the mix with these levels to one file, at the sample rate of the stems. True when the
+    format clipped it. `dest` only changes once the whole mix is written: not after an error, and
+    not when `stopped` ends it early with Cancelled."""
+    ext, subtype = eng.OUTPUT_FORMATS[fmt]
+    clipped = False
+    # Only what can be heard has to be read.
+    mixer = StemMixer({name: path for name, path in paths.items() if gains.get(name, 1.0)})
+    try:
+        fd, name = tempfile.mkstemp(prefix=".mix-", suffix="." + ext, dir=dest.parent)
+        os.close(fd)
+        part = Path(name)
+        try:
+            with sf.SoundFile(name, "w", mixer.rate, 2, subtype, format=ext.upper()) as out:
+                while mixer.pos < mixer.frames:
+                    if stopped():
+                        raise eng.Cancelled()
+                    x = mixer.read(1 << 16, gains)[0] * np.float32(master)
+                    if eng.will_clip(x, fmt):
+                        clipped = True
+                        x = np.clip(x, -1.0, 1.0)
+                    out.write(x)
+            if os.name != "nt":         # mkstemp makes files that only their owner can read
+                umask = os.umask(0)
+                os.umask(umask)
+                part.chmod(0o666 & ~umask)
+            os.replace(part, dest)
+        finally:
+            part.unlink(missing_ok=True)
+    finally:
+        mixer.close()
+    return clipped
 
 
 class _Feeder(QObject):

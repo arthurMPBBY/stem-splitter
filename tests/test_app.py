@@ -552,6 +552,76 @@ def test_export_all_checks_every_conflict_before_copying(window, tmp_path, monke
     assert all((dest / name).read_bytes() == b"new" for name in stems)
 
 
+def test_export_mix_writes_what_the_player_plays(monkeypatch, window, song, tmp_path):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    monkeypatch.setattr(window.engine, "_get_separator", lambda *a: FakeSeparator())
+    window._set_out_dir(tmp_path / "stems")
+    window.preset_cb.setCurrentIndex(window.preset_cb.findData("sw6"))
+    window.add_files([song])
+    window.start()
+    wait_for(lambda: window.songs[0].state == "done" and not window.running_indices)
+    dest, fmt = tmp_path / "karaoke.wav", "WAV 32-bit float"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        lambda *a: (str(dest), f"{fmt} (*.{eng.OUTPUT_FORMATS[fmt][0]})"))
+    stems = {n: sf.read(str(p), dtype="float32")[0] for n, p in window.songs[0].result.stems.items()}
+
+    def export():
+        window.export_mix()
+        assert not window.export_mix_act.isEnabled() and not window.go_btn.isEnabled()
+        wait_for(lambda: not window._exporting)
+        assert window.export_mix_act.isEnabled() and window.go_btn.isEnabled()
+        assert "Saved" in window.notice.text()
+
+    window.tracks[1].mute.click()                   # no vocals
+    window.tracks[2].fader.setValue(12)             # drums at +6 dB
+    export()
+    data, sr = sf.read(str(dest), dtype="float32")
+    assert sr == 48000 and sf.info(str(dest)).subtype == "FLOAT"
+    expected = sum(stems[n] for n in ("bass", "guitar", "piano", "other")) + stems["drums"] * 10 ** (6 / 20)
+    np.testing.assert_allclose(data, expected, atol=1e-5)
+    assert "Clipped" not in window.notice.text()
+
+    window.tracks[3].solo.click()                   # only the bass
+    window.master.setValue(-12)
+    dest, fmt = tmp_path / "bass.flac", "FLAC 24-bit"
+    export()
+    np.testing.assert_allclose(sf.read(str(dest))[0], stems["bass"] * 10 ** (-6 / 20), atol=1e-5)
+
+    window.tracks[3].fader.setValue(-120)
+    dest = tmp_path / "silent.flac"
+    window.export_mix()
+    assert "Nothing to export" in window.notice.text() and not dest.exists()
+
+    window.tracks[3].solo.click()
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a[2]))
+    dest, fmt = window.songs[0].result.stems["bass"], "WAV 32-bit float"
+    before = dest.read_bytes()
+    window.export_mix()                             # not over a stem that it reads
+    assert warnings and dest.read_bytes() == before and not window._exporting
+
+
+def test_export_mix_clips_only_fixed_point_and_leaves_nothing_half_written(tmp_path):
+    from stemsplitter.player import export_mix
+    stems = {}
+    for name in ("a", "b"):
+        stems[name] = tmp_path / f"{name}.wav"
+        sf.write(str(stems[name]), np.full((100000, 2), 0.75, np.float32), 44100, subtype="FLOAT")
+    dest = tmp_path / "out" / "mix.wav"
+    dest.parent.mkdir()
+    assert export_mix(stems, {}, 1.0, dest, "WAV 32-bit float") is False
+    assert sf.read(str(dest))[0].max() == 1.5
+    assert export_mix(stems, {}, 1.0, dest, "WAV 24-bit") is True
+    x, sr = sf.read(str(dest))
+    assert len(x) == 100000 and sr == 44100 and x.min() > 0.999
+    assert export_mix(stems, {"b": 0.0}, 1.0, dest, "WAV 24-bit") is False
+
+    before = dest.read_bytes()
+    with pytest.raises(eng.Cancelled):
+        export_mix(stems, {}, 1.0, dest, "WAV 24-bit", lambda: True)
+    assert dest.read_bytes() == before and list(dest.parent.iterdir()) == [dest]
+
+
 def test_m4a_original_plays_as_a_decoded_copy(window, tmp_path):
     import subprocess
     from stemsplitter.widgets import Track
